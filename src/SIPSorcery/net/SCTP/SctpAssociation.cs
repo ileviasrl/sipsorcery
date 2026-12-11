@@ -145,6 +145,34 @@ namespace SIPSorcery.Net
         /// </summary>
         public uint ARwnd { get; private set; }
 
+        /// <summary>
+        /// When true, DATA is acknowledged every second packet and when <see cref="SendPendingSack"/> is called
+        /// (RFC 4960 6.2) instead of after every DATA chunk. A SACK per chunk took about half of the receive thread
+        /// on an ARM unit (DTLS encrypt and send of each): the thread fell behind, acks came late, and the peer
+        /// retransmitted data that had already arrived.
+        /// </summary>
+        internal bool DelayedSack { get; set; }
+
+        private bool _sackPending;
+        private int _dataPacketsSinceSack;
+
+        /// <summary>
+        /// Sends the SACK held back by <see cref="DelayedSack"/>, if any.
+        /// </summary>
+        internal void SendPendingSack()
+        {
+            if (_sackPending)
+            {
+                _sackPending = false;
+                _dataPacketsSinceSack = 0;
+                var sack = _dataReceiver.GetSackChunk();
+                if (sack != null)
+                {
+                    SendChunk(sack);
+                }
+            }
+        }
+
         private uint _remoteVerificationTag;
         private uint _remoteInitialTSN;
 
@@ -386,6 +414,8 @@ namespace SIPSorcery.Net
             }
             else
             {
+                bool packetHadData = false;
+
                 foreach (var chunk in packet.Chunks)
                 {
                     var chunkType = (SctpChunkType)chunk.ChunkType;
@@ -440,10 +470,18 @@ namespace SIPSorcery.Net
                                 // in order frame arrives then all the in order ones will be supplied.
                                 var sortedFrames = _dataReceiver.OnDataChunk(dataChunk);
 
-                                var sack = _dataReceiver.GetSackChunk();
-                                if (sack != null)
+                                if (DelayedSack)
                                 {
-                                    SendChunk(sack);
+                                    _sackPending = true;
+                                    packetHadData = true;
+                                }
+                                else
+                                {
+                                    var sack = _dataReceiver.GetSackChunk();
+                                    if (sack != null)
+                                    {
+                                        SendChunk(sack);
+                                    }
                                 }
 
                                 foreach (var frame in sortedFrames)
@@ -563,6 +601,11 @@ namespace SIPSorcery.Net
                             logger.LogWarning("SCTP association no rule for {ChunkType} in state of {State}.", chunkType, State);
                             break;
                     }
+                }
+
+                if (packetHadData && (++_dataPacketsSinceSack >= 2 || _dataReceiver.NeedsImmediateSack))
+                {
+                    SendPendingSack();
                 }
             }
         }

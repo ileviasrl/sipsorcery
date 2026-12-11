@@ -75,6 +75,12 @@ namespace SIPSorcery.Net
         public DatagramTransport transport { get; private set; }
 
         /// <summary>
+        /// Says whether another received datagram is already waiting. When set (before <see cref="Start"/>), DATA
+        /// is acknowledged every second packet while datagrams wait and at once when none does.
+        /// </summary>
+        public Func<bool> HasPendingReceive { get; set; }
+
+        /// <summary>
         /// Indicates the role of this peer in the DTLS connection. This influences
         /// the selection of stream ID's for SCTP messages.
         /// </summary>
@@ -278,11 +284,20 @@ namespace SIPSorcery.Net
         private void DoReceive(object state)
         {
             byte[] recvBuffer = new byte[SctpAssociation.DEFAULT_ADVERTISED_RECEIVE_WINDOW];
+            var hasPendingReceive = HasPendingReceive;
+            RTCSctpAssociation.DelayedSack = hasPendingReceive != null;
 
             while (!_isClosed)
             {
                 try
                 {
+                    // A SACK held back while datagrams were waiting goes out before the next blocking receive, whatever
+                    // the last datagram was (a timeout, a non-DATA or malformed packet): there is no delayed ack timer.
+                    if (hasPendingReceive != null && !hasPendingReceive())
+                    {
+                        RTCSctpAssociation.SendPendingSack();
+                    }
+
                     int bytesRead = transport.Receive(recvBuffer, 0, recvBuffer.Length, RECEIVE_TIMEOUT_MILLISECONDS);
 
                     if (bytesRead == DtlsSrtpTransport.DTLS_RETRANSMISSION_CODE)

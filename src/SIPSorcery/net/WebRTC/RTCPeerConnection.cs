@@ -1610,7 +1610,9 @@ namespace SIPSorcery.Net
             try
             {
                 sctp.OnStateChanged += OnSctpTransportStateChanged;
-                sctp.Start(_dtlsHandle.Transport, _dtlsHandle.IsClient);
+                var dtlsHandle = _dtlsHandle;
+                sctp.HasPendingReceive = () => dtlsHandle.HasPendingData;
+                sctp.Start(dtlsHandle.Transport, dtlsHandle.IsClient);
 
                 if (DataChannels.Count > 0)
                 {

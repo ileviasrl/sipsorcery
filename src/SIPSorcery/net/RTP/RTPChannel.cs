@@ -310,7 +310,10 @@ public class RTPChannel : IDisposable
                     m_rtpReceiver.BeginReceiveFrom();
                 }
 
-                sendSocket.BeginSendTo(buffer, 0, buffer.Length, SocketFlags.None, dstEndPoint, EndSendTo, sendSocket);
+                // A UDP send does not wait for the peer: sent synchronously. The asynchronous send cost a Task, an
+                // IAsyncResult and a thread pool callback per packet, ~0.2 ms each on an ARM unit, which was most of
+                // the cost of every SCTP SACK sent from the data channel receive thread.
+                sendSocket.SendTo(buffer, 0, buffer.Length, SocketFlags.None, dstEndPoint);
                 return SocketError.Success;
             }
             catch (ObjectDisposedException) // Thrown when socket is closed. Can be safely ignored.
@@ -319,6 +322,8 @@ public class RTPChannel : IDisposable
             }
             catch (SocketException sockExcp)
             {
+                // Socket errors do not trigger a close, see EndSendTo.
+                logger.LogWarning(sockExcp, "SocketException RTPChannel Send ({SocketErrorCode}). {Message}", sockExcp.ErrorCode, sockExcp.Message);
                 return sockExcp.SocketErrorCode;
             }
             catch (Exception excp)

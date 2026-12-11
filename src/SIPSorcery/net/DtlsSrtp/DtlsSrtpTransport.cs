@@ -110,13 +110,26 @@ namespace SIPSorcery.Net
 
         public int GetSendLimit() => MAXIMUM_MTU;
 
+        private readonly System.Threading.SemaphoreSlim _dataReady = new System.Threading.SemaphoreSlim(0);
+        private volatile bool _receiveClosed;
+
+        /// <summary>
+        /// True when a received datagram is waiting to be read.
+        /// </summary>
+        public bool HasPendingData => !_data.IsEmpty;
+
         public void WriteToRecvStream(byte[] buffer)
         {
             _data.Enqueue(buffer);
+            _dataReady.Release();
         }
 
         public void Close()
         {
+            // Wakes a Receive waiting without a timeout (a wait of 0), which would otherwise never return.
+            _receiveClosed = true;
+            _dataReady.Release();
+
             var transport = Transport;
             if (transport != null)
             {
@@ -127,22 +140,26 @@ namespace SIPSorcery.Net
 
         public int Receive(byte[] buf, int off, int len, int waitMillis)
         {
-            long t = 0;
-            while(true)
+            // Waits for a datagram instead of polling every 25 ms, which added up to 25 ms to every reply.
+            int start = Environment.TickCount;
+            while (true)
             {
                 if (_data.TryDequeue(out var data))
                 {
                     Buffer.BlockCopy(data, 0, buf, off, data.Length);
                     return data.Length;
                 }
-                else
+
+                if (_receiveClosed)
                 {
-                    System.Threading.Thread.Sleep(25);
-                    t += 25;
-                    if (t > waitMillis)
-                    {
-                        return -1;
-                    }
+                    return -1;
+                }
+
+                // As per the BouncyCastle DatagramReceiver contract a wait of zero is an infinite timeout.
+                int remaining = waitMillis == 0 ? System.Threading.Timeout.Infinite : waitMillis - unchecked(Environment.TickCount - start);
+                if ((waitMillis != 0 && remaining <= 0) || !_dataReady.Wait(remaining))
+                {
+                    return -1;
                 }
             }
         }

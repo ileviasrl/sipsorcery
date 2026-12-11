@@ -38,6 +38,9 @@ namespace SIPSorcery.Net
         /// </summary>
         public const int MAX_BURST = 4;
 
+        /// <summary>ilevia patch: most new data chunks sent in one pass of the send loop, the windows permitting.</summary>
+        public const int NEW_DATA_BURST = 32;
+
         /// <summary>
         /// Milliseconds to wait between bursts if no SACK chunks are received in the interim.
         /// Eventually if no SACK chunks are received the congestion or receiver windows
@@ -200,6 +203,11 @@ namespace SIPSorcery.Net
         {
             if (sack != null)
             {
+                // ilevia patch: "fully utilized" (RFC 9260 7.2.1) is about the flight this SACK answers. Judged after
+                // the acked chunks were removed, the window almost never counted as used and stayed at its initial
+                // 4380 bytes, ~3 chunks per round trip.
+                uint flightBeforeSack = _outstandingBytes;
+
                 if (_inRetransmitMode)
                 {
                     logger.LogTrace("SCTP sender exiting retransmit mode.");
@@ -291,7 +299,7 @@ namespace SIPSorcery.Net
                 }
 
                 _receiverWindow = CalculateReceiverWindow(sack.ARwnd);
-                _congestionWindow = CalculateCongestionWindow(_lastAckedDataChunkSize);
+                _congestionWindow = CalculateCongestionWindow(_lastAckedDataChunkSize, flightBeforeSack);
 
                 // SACK's will normally allow more data to be sent.
                 _senderMre.Set();
@@ -617,10 +625,20 @@ namespace SIPSorcery.Net
                 // if it has cwnd or more bytes of data outstanding to that transport address.
 
                 // Send any new data chunks that have not yet been sent.
-                if (chunksSent < burstSize && _sendQueue.Count > 0 && _congestionWindow > outstandingBytes)
+                // ilevia patch: new chunks go out while the congestion and receiver windows have room, up to
+                // NEW_DATA_BURST a pass. MAX_BURST (4) a wakeup, wakeups paced by SACKs, kept ~5-11 KB in flight
+                // whatever the window: ~330 KB/s on a LAN. Retransmit and fast recovery still send one at a time.
+                // The receiver window shrinks with every chunk sent until the next SACK (RFC 4960 6.1 B), and with
+                // nothing in flight one chunk may probe a zero window (6.1 A).
+                int newDataBurst = burstSize == 1 ? 1 : NEW_DATA_BURST;
+                uint flight = outstandingBytes;
+                if (chunksSent < newDataBurst && _sendQueue.Count > 0 && _congestionWindow > flight)
                 {
-                    while (chunksSent < burstSize && _sendQueue.TryDequeue(out var dataChunk))
+                    while (chunksSent < newDataBurst && _congestionWindow > flight && (_receiverWindow > 0 || flight == 0)
+                        && _sendQueue.TryDequeue(out var dataChunk))
                     {
+                        flight += (uint)dataChunk.UserData.Length;
+                        _receiverWindow = _receiverWindow > (uint)dataChunk.UserData.Length ? _receiverWindow - (uint)dataChunk.UserData.Length : 0;
                         dataChunk.LastSentAt = DateTime.Now;
                         dataChunk.SendCount = 1;
 
@@ -652,7 +670,9 @@ namespace SIPSorcery.Net
             {
                 if (_receiverWindow > 0 && _congestionWindow > _outstandingBytes)
                 {
-                    return _burstPeriodMilliseconds;
+                    // ilevia patch: new data and room for it: the next pass at once (missing chunks alone keep the
+                    // burst period, they wait for their third report)
+                    return _sendQueue.Count > 0 ? 0 : _burstPeriodMilliseconds;
                 }
                 else
                 {
@@ -726,13 +746,15 @@ namespace SIPSorcery.Net
         /// </summary>
         /// <param name="lastAckDataChunkSize">The size of last ACK'ed DATA chunk.</param>
         /// <returns>A congestion window value.</returns>
-        private uint CalculateCongestionWindow(int lastAckDataChunkSize)
+        private uint CalculateCongestionWindow(int lastAckDataChunkSize, uint flightBeforeSack)
         {
+            // fully utilized: the flight was within one MTU of the window (chunks go out while the window has room)
+            bool fullyUtilized = flightBeforeSack + _defaultMTU > _congestionWindow;
             if (_congestionWindow < _slowStartThreshold)
             {
                 // In Slow-Start mode, see RFC4960 7.2.1.
 
-                if (_congestionWindow < _outstandingBytes)
+                if (fullyUtilized)
                 {
                     // When cwnd is less than or equal to ssthresh, an SCTP endpoint MUST
                     // use the slow - start algorithm to increase cwnd only if the current
@@ -752,7 +774,7 @@ namespace SIPSorcery.Net
             {
                 // In Congestion Avoidance mode, see RFC4960 7.2.2.
 
-                if (_congestionWindow < _outstandingBytes)
+                if (fullyUtilized)
                 {
                     logger.LogTrace("SCTP sender congestion window in congestion avoidance increased from {OldCwnd} to {NewCwnd}.", _congestionWindow, _congestionWindow + _defaultMTU);
 

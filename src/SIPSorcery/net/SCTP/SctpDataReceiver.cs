@@ -93,6 +93,19 @@ namespace SIPSorcery.Net
         /// </summary>
         private const int MAX_FRAME_SIZE = 262144;
 
+        /// <summary>
+        /// Smallest chunk size assumed when turning the receive window (bytes) into a TSN window (chunks).
+        /// A peer may have a whole receive window in flight in chunks smaller than the MTU: a TSN window of
+        /// receive window / MTU dropped them as out of window.
+        /// </summary>
+        private const uint WINDOW_CHUNK_BYTES = 256;
+
+        /// <summary>
+        /// At most this many gap blocks and duplicate TSNs go in one SACK, so that it always fits a packet.
+        /// </summary>
+        private const int MAX_SACK_GAP_BLOCKS = 64;
+        private const int MAX_SACK_DUPLICATE_TSNS = 32;
+
         private static ILogger logger = LogFactory.CreateLogger<SctpDataReceiver>();
 
         /// <summary>
@@ -177,7 +190,7 @@ namespace SIPSorcery.Net
             _initialTSN = initialTSN;
 
             mtu = mtu != 0 ? mtu : SctpUdpTransport.DEFAULT_UDP_MTU;
-            _windowSize = (ushort)(_receiveWindow / mtu);
+            _windowSize = (ushort)Math.Min(ushort.MaxValue, _receiveWindow / Math.Min(mtu, WINDOW_CHUNK_BYTES));
             _windowSize = (_windowSize < WINDOW_SIZE_MINIMUM) ? WINDOW_SIZE_MINIMUM : _windowSize;
 
             logger.LogDebug("SCTP windows size for data receiver set at {WindowSize}.", _windowSize);
@@ -209,17 +222,21 @@ namespace SIPSorcery.Net
             if (_inOrderReceiveCount == 0 &&
                 GetDistance(_initialTSN, dataChunk.TSN) > _windowSize)
             {
-                logger.LogWarning("SCTP data receiver received a data chunk with a TSN {TSN} when the initial TSN was {InitialTSN} and a window size of {WindowSize}, ignoring.", dataChunk.TSN, _initialTSN, _windowSize);
+                logger.LogDebug("SCTP data receiver received a data chunk with a TSN {TSN} when the initial TSN was {InitialTSN} and a window size of {WindowSize}, ignoring.", dataChunk.TSN, _initialTSN, _windowSize);
+                CountIgnoredChunk();
             }
             else if (_inOrderReceiveCount > 0 &&
                 GetDistance(_lastInOrderTSN, dataChunk.TSN) > _windowSize)
             {
-                logger.LogWarning("SCTP data receiver received a data chunk with a TSN {TSN} when the expected TSN was {ExpectedTSN} and a window size of {WindowSize}, ignoring.", dataChunk.TSN, _lastInOrderTSN + 1, _windowSize);
+                logger.LogDebug("SCTP data receiver received a data chunk with a TSN {TSN} when the expected TSN was {ExpectedTSN} and a window size of {WindowSize}, ignoring.", dataChunk.TSN, _lastInOrderTSN + 1, _windowSize);
+                CountIgnoredChunk();
             }
             else if (_inOrderReceiveCount > 0 &&
                 !IsNewer(_lastInOrderTSN, dataChunk.TSN))
             {
-                logger.LogWarning("SCTP data receiver received an old data chunk with TSN {TSN} when the expected TSN was {ExpectedTSN}, ignoring.", dataChunk.TSN, _lastInOrderTSN + 1);
+                logger.LogDebug("SCTP data receiver received an old data chunk with TSN {TSN} when the expected TSN was {ExpectedTSN}, ignoring.", dataChunk.TSN, _lastInOrderTSN + 1);
+                RecordDuplicate(dataChunk.TSN);
+                CountIgnoredChunk();
             }
             else if (!_forwardTSN.ContainsKey(dataChunk.TSN))
             {
@@ -294,14 +311,7 @@ namespace SIPSorcery.Net
             else
             {
                 logger.LogTrace("SCTP duplicate TSN received for {TSN}.", dataChunk.TSN);
-                if (!_duplicateTSN.ContainsKey(dataChunk.TSN))
-                {
-                    _duplicateTSN.Add(dataChunk.TSN, 1);
-                }
-                else
-                {
-                    _duplicateTSN[dataChunk.TSN] = _duplicateTSN[dataChunk.TSN] + 1;
-                }
+                RecordDuplicate(dataChunk.TSN);
             }
 
             if (!frame.IsEmpty() && !dataChunk.Unordered)
@@ -320,6 +330,11 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
+        /// True when a SACK must go out at once: TSNs are missing or duplicates arrived (RFC 4960 6.2).
+        /// </summary>
+        internal bool NeedsImmediateSack => _forwardTSN.Count > 0 || _duplicateTSN.Count > 0;
+
+        /// <summary>
         /// Gets a SACK chunk that represents the current state of the receiver.
         /// </summary>
         /// <returns>A SACK chunk that can be sent to the remote peer to update the ACK TSN and
@@ -329,15 +344,70 @@ namespace SIPSorcery.Net
             // Can't create a SACK until the initial DATA chunk has been received.
             if (_inOrderReceiveCount > 0)
             {
-                SctpSackChunk sack = new SctpSackChunk(_lastInOrderTSN, _receiveWindow);
-                sack.GapAckBlocks = GetForwardTSNGaps();
-                sack.DuplicateTSN = _duplicateTSN.Keys.ToList();
+                // RFC 4960 6.2: the advertised window shrinks by the data held for reassembly beyond the cumulative ack or ordering, and
+                // duplicates are reported once, in the next SACK. Both were never updated: the duplicate list grew
+                // with every retransmission until the SACK no longer fitted a packet.
+                SctpSackChunk sack = new SctpSackChunk(_lastInOrderTSN, GetAdvertisedWindow());
+                var gaps = GetForwardTSNGaps();
+                sack.GapAckBlocks = gaps.Count > MAX_SACK_GAP_BLOCKS ? gaps.GetRange(0, MAX_SACK_GAP_BLOCKS) : gaps;
+                sack.DuplicateTSN = _duplicateTSN.Keys.Take(MAX_SACK_DUPLICATE_TSNS).ToList();
+                _duplicateTSN.Clear();
                 return sack;
             }
             else
             {
                 return null;
             }
+        }
+
+        private int _ignoredChunks;
+        private int _ignoredLoggedAt = Environment.TickCount - 1000;
+
+        /// <summary>
+        /// Warns about ignored (old or out of window) chunks at most once a second. A peer retransmitting a window
+        /// logged hundreds of warnings a second, and the logging took CPU from the receive thread that had fallen behind.
+        /// </summary>
+        private void CountIgnoredChunk()
+        {
+            _ignoredChunks++;
+            int now = Environment.TickCount;
+            if (unchecked(now - _ignoredLoggedAt) >= 1000)
+            {
+                logger.LogWarning("SCTP data receiver ignored {Count} old or out of window data chunks in the last {Seconds:0.0} s, expected TSN {ExpectedTSN}.",
+                    _ignoredChunks, unchecked(now - _ignoredLoggedAt) / 1000.0, _lastInOrderTSN + 1);
+                _ignoredChunks = 0;
+                _ignoredLoggedAt = now;
+            }
+        }
+
+        private void RecordDuplicate(uint tsn)
+        {
+            _duplicateTSN.TryGetValue(tsn, out int count);
+            _duplicateTSN[tsn] = count + 1;
+        }
+
+        /// <summary>
+        /// The receive window less the bytes held as fragments beyond the cumulative ack or as complete messages
+        /// waiting for an earlier one of their stream.
+        /// </summary>
+        private uint GetAdvertisedWindow()
+        {
+            long held = 0;
+            foreach (var chunk in _fragmentedChunks.Values)
+            {
+                if (IsNewer(_lastInOrderTSN, chunk.TSN))
+                {
+                    held += chunk.UserData?.Length ?? 0;
+                }
+            }
+            foreach (var frames in _streamOutOfOrderFrames.Values)
+            {
+                foreach (var frame in frames.Values)
+                {
+                    held += frame.UserData?.Length ?? 0;
+                }
+            }
+            return held >= _receiveWindow ? 0 : _receiveWindow - (uint)held;
         }
 
         /// <summary>

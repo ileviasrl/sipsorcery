@@ -159,6 +159,59 @@ namespace SIPSorcery.Net.UnitTests
         }
 
         /// <summary>
+        /// ilevia patch: without SACKs, new data stays within the receiver window the peer last advertised even when
+        /// the congestion window is larger (RFC 4960 6.1 B: every chunk sent reduces rwnd until the next SACK).
+        /// </summary>
+        [Fact]
+        public async Task NewDataStaysWithinReceiverWindowBetweenSacks()
+        {
+            ushort mtu = 1400;
+            uint arwnd = 20u * mtu;
+            long sentBytes = 0;
+
+            SctpDataSender sender = new SctpDataSender("rwnd", (chunk) => Interlocked.Add(ref sentBytes, chunk.UserData.Length), mtu, 0, arwnd);
+            // a congestion window that grew past the receiver window
+            sender._congestionWindow = 200u * mtu;
+            sender.StartSending();
+
+            var buffer = new byte[mtu];
+            for (int i = 0; i < 100; i++)
+            {
+                sender.SendData(0, 0, buffer);
+            }
+
+            await Task.Delay(300);
+            sender.Close();
+
+            Assert.True(Interlocked.Read(ref sentBytes) <= arwnd, $"{Interlocked.Read(ref sentBytes)} bytes sent without a SACK, the receiver window is {arwnd}.");
+        }
+
+        /// <summary>
+        /// ilevia patch: a peer advertising a zero window still gets one chunk when nothing is in flight (RFC 4960
+        /// 6.1 A), so that its SACK can open the window again.
+        /// </summary>
+        [Fact]
+        public async Task ZeroWindowProbeWhenNothingInFlight()
+        {
+            ushort mtu = 1400;
+            int sentChunks = 0;
+
+            SctpDataSender sender = new SctpDataSender("probe", (chunk) => Interlocked.Increment(ref sentChunks), mtu, 0, 0);
+            sender.StartSending();
+
+            var buffer = new byte[mtu];
+            for (int i = 0; i < 10; i++)
+            {
+                sender.SendData(0, 0, buffer);
+            }
+
+            await Task.Delay(300);
+            sender.Close();
+
+            Assert.Equal(1, Volatile.Read(ref sentChunks));
+        }
+
+        /// <summary>
         /// Tests that the congestion window increases in slow start mode.
         /// </summary>
         [Fact(Skip = "Regularly failing on AppVeyor CI.")]
